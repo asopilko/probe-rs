@@ -53,6 +53,32 @@ macro_rules! attached_regs_to_mem_ap {
 // Re-export the macro so that it can be used in this crate.
 pub(crate) use attached_regs_to_mem_ap;
 
+/// `hnonsec_setup` and `note_hnonsec` for an AHB AP, whose CSW has `HNONSEC` and `SPIDEN`.
+macro_rules! ahb_hnonsec {
+    () => {
+        fn hnonsec_setup(&self, hnonsec: bool) -> Option<u32> {
+            if !hnonsec && !self.csw.SPIDEN() {
+                tracing::debug!("SPIDEN is clear, a secure access goes out non-secure");
+            }
+            // A secure access needs SPIDEN.
+            let hnonsec = hnonsec || !self.csw.SPIDEN();
+            if self.csw.HNONSEC() == hnonsec {
+                return None;
+            }
+            let mut csw = self.csw;
+            csw.set_HNONSEC(hnonsec);
+            Some(csw.into())
+        }
+
+        fn note_hnonsec(&mut self, hnonsec: bool) {
+            let hnonsec = hnonsec || !self.csw.SPIDEN();
+            self.csw.set_HNONSEC(hnonsec);
+        }
+    };
+}
+
+pub(crate) use ahb_hnonsec;
+
 /// What it takes to put a memory AP into a transfer size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSizeSetup {
@@ -85,6 +111,14 @@ pub trait MemoryApType:
 
     /// Returns whether the Memory AP only supports 32 bit data size.
     fn supports_only_32bit_data_size(&self) -> bool;
+
+    /// The CSW write that sets HNONSEC to `hnonsec`, if needed. It stays 1 without SPIDEN.
+    fn hnonsec_setup(&self, _hnonsec: bool) -> Option<u32> {
+        None
+    }
+
+    /// Record that the [`Self::hnonsec_setup`] write was sent.
+    fn note_hnonsec(&mut self, _hnonsec: bool) {}
 
     /// What it takes to put this AP into `data_size`.
     ///
@@ -287,6 +321,14 @@ impl AccessPortType for MemoryAp {
 
 impl MemoryApType for MemoryAp {
     type CSW = CSW;
+
+    fn hnonsec_setup(&self, hnonsec: bool) -> Option<u32> {
+        mem_ap_forward!(self, hnonsec_setup(hnonsec))
+    }
+
+    fn note_hnonsec(&mut self, hnonsec: bool) {
+        mem_ap_forward!(self, note_hnonsec(hnonsec))
+    }
 
     fn has_large_address_extension(&self) -> bool {
         mem_ap_forward!(self, has_large_address_extension())

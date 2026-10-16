@@ -48,6 +48,25 @@ impl MockMemoryAp {
             batches: Vec::new(),
         }
     }
+
+    /// Makes the mock report secure debug as enabled.
+    #[cfg(test)]
+    pub fn with_spiden(mut self) -> Self {
+        let mut csw = CSW::from_raw(self.store[&CSW::ADDRESS]);
+        csw.set_SPIDEN(true);
+        self.store.insert(CSW::ADDRESS, csw.into());
+        self
+    }
+
+    /// The HNONSEC bit of every CSW write in batch `index`.
+    #[cfg(test)]
+    pub fn hnonsec_writes(&self, index: usize) -> Vec<bool> {
+        self.batches[index]
+            .iter()
+            .filter(|&&(address, _)| address == CSW::ADDRESS)
+            .map(|&(_, value)| CSW::from_raw(value.expect("a CSW write")).HNONSEC())
+            .collect()
+    }
 }
 
 impl DapAccess for MockMemoryAp {

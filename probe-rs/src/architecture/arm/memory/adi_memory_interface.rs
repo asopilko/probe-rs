@@ -6,7 +6,7 @@ use crate::{
             AccessPortType, ApAccess, ApRegister, CSW, DRW, DataSize, TAR, TAR2,
             memory_ap::{DataSizeSetup, MemoryAp, MemoryApType},
         },
-        memory::ArmMemoryInterface,
+        memory::{ArmMemoryInterface, MemoryAccessSecurity, MemoryAccessSecurityPolicy},
     },
     memory::{Operation, OperationKind},
     probe::DebugProbeError,
@@ -29,6 +29,7 @@ pub(crate) struct ADIMemoryInterface<'interface, APA: DapAccess> {
     epoch: u64,
     /// Whether `memory_ap` is known to match the hardware.
     trusted: bool,
+    security_policy: Option<MemoryAccessSecurityPolicy>,
 }
 
 impl<'interface, APA> ADIMemoryInterface<'interface, APA>
@@ -39,6 +40,7 @@ where
     pub fn new(
         interface: &'interface mut APA,
         access_port_address: &FullyQualifiedApAddress,
+        security_policy: Option<MemoryAccessSecurityPolicy>,
     ) -> Result<ADIMemoryInterface<'interface, APA>, ArmError> {
         let memory_ap = match interface.take_memory_ap(access_port_address) {
             Some(memory_ap) => memory_ap,
@@ -49,6 +51,7 @@ where
             interface,
             memory_ap,
             trusted: true,
+            security_policy,
         })
     }
 }
@@ -189,39 +192,37 @@ where
     /// Append the accesses that point the AP at `address`, to prefix the transfers they set up.
     ///
     /// TAR, TAR2 and DRW share a register bank, so one list carries all three.
-    fn push_target_address(
-        &self,
-        accesses: &mut Vec<(u64, Option<u32>)>,
-        address: u64,
-    ) -> Result<(), ArmError> {
+    fn push_target_address(&self, accesses: &mut Vec<(u64, Option<u32>)>, address: u64) {
         if self.memory_ap.has_large_address_extension() {
             accesses.push((TAR2::ADDRESS, Some((address >> 32) as u32)));
-        } else if address > u32::MAX as u64 {
-            return Err(ArmError::OutOfBounds);
         }
         accesses.push((TAR::ADDRESS, Some(address as u32)));
+    }
+
+    /// Fail for a shape the AP cannot address, before anything about it is recorded.
+    fn check_bounds(&self, shape: &Shape) -> Result<(), ArmError> {
+        let end = shape
+            .address
+            .checked_add(shape.elements as u64 * shape.width.bytes())
+            .ok_or(ArmError::OutOfBounds)?;
+        if end > 1 << 32 && !self.memory_ap.has_large_address_extension() {
+            return Err(ArmError::OutOfBounds);
+        }
         Ok(())
     }
 
     /// The AP register accesses that perform `shape`.
     ///
     /// `word` supplies each written DRW word by element and word index, and returns `None`
-    /// throughout for a read. The whole access, auto-increment windows included, comes back as one
-    /// list, so the address writes and the transfers they set up reach the probe together.
+    /// throughout for a read. The whole access, auto-increment windows and security changes
+    /// included, comes back as one list, so the setup and the transfers reach the probe together.
     fn lower(
-        &self,
+        &mut self,
         shape: &Shape,
         mut word: impl FnMut(usize, usize) -> Option<u32>,
-    ) -> Result<Vec<(u64, Option<u32>)>, ArmError> {
+    ) -> Vec<(u64, Option<u32>)> {
+        debug_assert!(self.check_bounds(shape).is_ok());
         let span = shape.elements as u64 * shape.width.bytes();
-
-        // Every address below is derived from `shape`, so checking the whole span here covers
-        // each one the walk produces.
-        shape
-            .address
-            .checked_add(span)
-            .ok_or(ArmError::OutOfBounds)?;
-
         let windows = span.div_ceil(AUTOINCR_LIMIT) as usize;
         let mut accesses = Vec::with_capacity(shape.words() + 2 * windows.max(1));
         let mut done = 0;
@@ -231,9 +232,21 @@ where
             let address = shape.element_address(done);
             let per_window = autoincr_max_bytes(address) / shape.width.bytes() as usize;
             debug_assert!(per_window > 0, "an aligned element fits its window");
-            let chunk = (shape.elements - done).min(per_window);
+            let mut chunk = (shape.elements - done).min(per_window);
 
-            self.push_target_address(&mut accesses, address)?;
+            if let Some(policy) = &self.security_policy {
+                let security = policy(address);
+                chunk = (1..chunk)
+                    .find(|&element| policy(shape.element_address(done + element)) != security)
+                    .unwrap_or(chunk);
+                let non_secure = security == MemoryAccessSecurity::NonSecure;
+                if let Some(csw) = self.memory_ap.hnonsec_setup(non_secure) {
+                    accesses.push((CSW::ADDRESS, Some(csw)));
+                    self.memory_ap.note_hnonsec(non_secure);
+                }
+            }
+
+            self.push_target_address(&mut accesses, address);
             for element in done..done + chunk {
                 for index in 0..shape.width.drw_words() {
                     accesses.push((DRW::ADDRESS, word(element, index)));
@@ -243,7 +256,7 @@ where
             done += chunk;
         }
 
-        Ok(accesses)
+        accesses
     }
 
     /// Read `shape` into the DRW words it produces.
@@ -284,15 +297,17 @@ where
             ));
         }
 
-        Ok(Some(Shape::new(operation.address, width, elements)))
+        let shape = Shape::new(operation.address, width, elements);
+        self.check_bounds(&shape)?;
+        Ok(Some(shape))
     }
 
     /// The accesses that perform `operation`, whose shape the caller has already worked out.
     fn lower_operation(
-        &self,
+        &mut self,
         operation: &Operation<'_>,
         shape: &Shape,
-    ) -> Result<Vec<(u64, Option<u32>)>, ArmError> {
+    ) -> Vec<(u64, Option<u32>)> {
         match &operation.operation {
             OperationKind::Read8(_)
             | OperationKind::Read16(_)
@@ -440,7 +455,7 @@ where
             let shape = Shape::new(address, Width::U8, head.len());
             let more = self.lower(&shape, |element, _| {
                 Some(shape.put_lane(head[element] as u32, element))
-            })?;
+            });
             pieces.extend(more);
         }
 
@@ -449,7 +464,7 @@ where
             let shape = Shape::new(address + head.len() as u64, Width::U32, words.len());
             let more = self.lower(&shape, |element, _| {
                 Some(u32::from_le_bytes(words[element]))
-            })?;
+            });
             pieces.extend(more);
         }
 
@@ -459,7 +474,7 @@ where
             let shape = Shape::new(tail_address, Width::U8, tail.len());
             let more = self.lower(&shape, |element, _| {
                 Some(shape.put_lane(tail[element] as u32, element))
-            })?;
+            });
             pieces.extend(more);
         }
 
@@ -506,13 +521,6 @@ where
                 Err(error) => return stop(lowered, error),
             };
 
-            // Lowered before the size is settled: `push_datasize` records a CSW write as sent, so
-            // nothing may be recorded for an operation that then turns out not to lower.
-            let more = match self.lower_operation(operation, &shape) {
-                Ok(more) => more,
-                Err(error) => return stop(lowered, error),
-            };
-
             let size = shape
                 .width
                 .data_size(self.memory_ap.has_large_data_extension());
@@ -528,6 +536,7 @@ where
             } else {
                 0
             };
+            let more = self.lower_operation(operation, &shape);
             lowered.accesses.extend(more);
             lowered.spans.push((lowered.words, reads));
             lowered.words += reads;
@@ -616,14 +625,13 @@ where
         word: impl FnMut(usize, usize) -> Option<u32>,
         words: &mut [u32],
     ) -> Result<(), ArmError> {
-        // Lowered before the size is settled: `push_datasize` records a CSW write as sent, so a
-        // shape that does not lower must not record a size.
-        let transfers = self.lower(shape, word)?;
+        // Before the size is settled: `push_datasize` records a CSW write as sent.
+        self.check_bounds(shape)?;
         let size = shape
             .width
             .data_size(self.memory_ap.has_large_data_extension());
 
-        let mut accesses = Vec::with_capacity(transfers.len() + 1);
+        let mut accesses = Vec::new();
         if !self.push_datasize(&mut accesses, size)?
             && let Err(error) = self.memory_ap.try_set_datasize(self.interface, size)
         {
@@ -632,7 +640,7 @@ where
             self.trusted &= self.memory_ap.status(self.interface).is_ok();
             return Err(error);
         }
-        accesses.extend(transfers);
+        accesses.extend(self.lower(shape, word));
 
         let result =
             self.interface
@@ -884,9 +892,10 @@ where
 #[cfg(test)]
 mod tests {
     use scroll::Pread;
+    use std::sync::Arc;
     use test_log::test;
 
-    use super::{Shape, Width};
+    use super::{MemoryAccessSecurity, Shape, Width};
     use crate::memory::{Operation, OperationKind};
     use crate::{
         MemoryInterface,
@@ -900,7 +909,7 @@ mod tests {
         fn new_mock(
             mock: &'interface mut MockMemoryAp,
         ) -> ADIMemoryInterface<'interface, MockMemoryAp> {
-            Self::new(mock, &FullyQualifiedApAddress::v1_with_default_dp(0)).unwrap()
+            Self::new(mock, &FullyQualifiedApAddress::v1_with_default_dp(0), None).unwrap()
         }
 
         fn mock_memory(&self) -> &[u8] {
@@ -926,11 +935,9 @@ mod tests {
         use crate::architecture::arm::ap::{ApRegister, DRW, TAR};
 
         let mut mock = MockMemoryAp::with_pattern_and_size(256);
-        let mi = ADIMemoryInterface::new_mock(&mut mock);
+        let mut mi = ADIMemoryInterface::new_mock(&mut mock);
 
-        let accesses = mi
-            .lower(&Shape::new(0x2000_0000, Width::U32, 3), |_, _| None)
-            .unwrap();
+        let accesses = mi.lower(&Shape::new(0x2000_0000, Width::U32, 3), |_, _| None);
 
         assert_eq!(
             accesses,
@@ -950,11 +957,9 @@ mod tests {
         // TAR only auto-increments in its low ten bits, so a run that crosses a 1 KiB boundary has
         // to say where it is again.
         let mut mock = MockMemoryAp::with_pattern_and_size(256);
-        let mi = ADIMemoryInterface::new_mock(&mut mock);
+        let mut mi = ADIMemoryInterface::new_mock(&mut mock);
 
-        let accesses = mi
-            .lower(&Shape::new(0x2000_03F8, Width::U32, 3), |_, _| None)
-            .unwrap();
+        let accesses = mi.lower(&Shape::new(0x2000_03F8, Width::U32, 3), |_, _| None);
 
         assert_eq!(
             accesses,
@@ -1039,6 +1044,112 @@ mod tests {
         }
         assert_eq!(mi.mock_memory()[0x11], 0xAB);
         assert_eq!(&mi.mock_memory()[0x20..0x24], &0x1122_3344u32.to_le_bytes());
+    }
+
+    fn non_secure_from_0x80(address: u64) -> MemoryAccessSecurity {
+        if address >= 0x80 {
+            MemoryAccessSecurity::NonSecure
+        } else {
+            MemoryAccessSecurity::Secure
+        }
+    }
+
+    #[test]
+    fn a_security_change_shares_the_batch_with_its_transfers() {
+        use crate::architecture::arm::ap::{ApRegister, CSW, DRW, TAR};
+
+        let mut mock = MockMemoryAp::with_pattern_and_size(256).with_spiden();
+        let mut mi = ADIMemoryInterface::new(
+            &mut mock,
+            &FullyQualifiedApAddress::v1_with_default_dp(0),
+            Some(Arc::new(non_secure_from_0x80)),
+        )
+        .unwrap();
+
+        let mut read = [0u32; 2];
+        let mut operations = [
+            Operation::new(0x7C, OperationKind::Write32(&[0x1111_1111, 0x2222_2222])),
+            Operation::new(0x7C, OperationKind::Read32(&mut read)),
+        ];
+        mi.execute_memory_operations(&mut operations);
+        for operation in &operations {
+            assert!(operation.result.as_ref().expect("ran").is_ok());
+        }
+        assert_eq!(read, [0x1111_1111, 0x2222_2222]);
+
+        let batches = &mi.interface.batches;
+        assert_eq!(batches.len(), 1, "both operations share one batch");
+        // Write: size, 0x80 non-secure. Read: 0x7C secure, 0x80 non-secure.
+        assert_eq!(mi.interface.hnonsec_writes(0), [false, true, false, true]);
+        let registers: Vec<u64> = batches[0].iter().map(|&(address, _)| address).collect();
+        assert_eq!(
+            registers,
+            [
+                CSW::ADDRESS,
+                TAR::ADDRESS,
+                DRW::ADDRESS,
+                CSW::ADDRESS,
+                TAR::ADDRESS,
+                DRW::ADDRESS,
+                CSW::ADDRESS,
+                TAR::ADDRESS,
+                DRW::ADDRESS,
+                CSW::ADDRESS,
+                TAR::ADDRESS,
+                DRW::ADDRESS,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_security_change_keeps_the_new_transfer_size() {
+        let mut mock = MockMemoryAp::with_pattern_and_size(256).with_spiden();
+        let mut mi = ADIMemoryInterface::new(
+            &mut mock,
+            &FullyQualifiedApAddress::v1_with_default_dp(0),
+            Some(Arc::new(non_secure_from_0x80)),
+        )
+        .unwrap();
+        mi.write_word_32(0x10, 0x1122_3344)
+            .expect("write_word_32 failed");
+
+        mi.write_8(0x7E, &[0xA1, 0xA2, 0xA3, 0xA4])
+            .expect("write_8 failed");
+
+        assert_eq!(
+            &mi.mock_memory()[0x7C..0x84],
+            &[0x7D, 0x7E, 0xA1, 0xA2, 0xA3, 0xA4, 0x83, 0x84]
+        );
+    }
+
+    #[test]
+    fn an_access_without_a_policy_leaves_hnonsec_alone() {
+        use crate::architecture::arm::ap::MemoryApType;
+
+        let mut mock = MockMemoryAp::with_pattern_and_size(256).with_spiden();
+        let mut mi = ADIMemoryInterface::new_mock(&mut mock);
+        mi.memory_ap.note_hnonsec(true);
+
+        mi.write_word_32(0x10, 0x1122_3344)
+            .expect("write_word_32 failed");
+
+        assert!(!mi.interface.hnonsec_writes(0).contains(&false));
+    }
+
+    #[test]
+    fn an_access_stays_non_secure_without_spiden() {
+        let mut mock = MockMemoryAp::with_pattern_and_size(256);
+        let mut mi = ADIMemoryInterface::new(
+            &mut mock,
+            &FullyQualifiedApAddress::v1_with_default_dp(0),
+            Some(Arc::new(non_secure_from_0x80)),
+        )
+        .unwrap();
+
+        mi.write_32(0x7C, &[0x1111_1111, 0x2222_2222])
+            .expect("write_32 failed");
+
+        assert!(!mi.interface.hnonsec_writes(0).contains(&false));
     }
 
     #[test]

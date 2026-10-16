@@ -3,7 +3,21 @@
 mod adi_memory_interface;
 pub mod romtable;
 
+/// The security attribute of a memory access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAccessSecurity {
+    /// `CSW.HNONSEC = 0`.
+    Secure,
+    /// `CSW.HNONSEC = 1`.
+    NonSecure,
+}
+
+/// The security attribute an access to the address needs.
+pub type MemoryAccessSecurityPolicy = Arc<dyn Fn(u64) -> MemoryAccessSecurity + Send + Sync>;
+
 pub(crate) use adi_memory_interface::ADIMemoryInterface;
+
+use std::sync::Arc;
 
 use crate::{CoreStatus, memory::MemoryInterface, probe::DebugProbeError};
 

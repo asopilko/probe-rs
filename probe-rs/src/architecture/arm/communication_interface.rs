@@ -936,9 +936,16 @@ impl ArmDebugInterface for ArmCommunicationInterface {
         &mut self,
         access_port_address: &FullyQualifiedApAddress,
     ) -> Result<Box<dyn ArmMemoryInterface + '_>, ArmError> {
+        let security_policy = self.sequence.memory_security_policy(access_port_address);
         let memory_interface: Box<dyn ArmMemoryInterface + '_> = match access_port_address.ap() {
-            ApAddress::V1(_) => Box::new(ADIMemoryInterface::new(self, access_port_address)?),
-            ApAddress::V2(_) => ap::v2::new_memory_interface(self, access_port_address)?,
+            ApAddress::V1(_) => Box::new(ADIMemoryInterface::new(
+                self,
+                access_port_address,
+                security_policy,
+            )?),
+            ApAddress::V2(_) => {
+                ap::v2::new_memory_interface(self, access_port_address, security_policy)?
+            }
         };
         Ok(memory_interface)
     }

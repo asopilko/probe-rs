@@ -45,6 +45,8 @@ impl AmbaAhb5Hprot {
 impl super::MemoryApType for AmbaAhb5Hprot {
     type CSW = CSW;
 
+    super::ahb_hnonsec!();
+
     fn status<P: ApAccess + ?Sized>(&mut self, probe: &mut P) -> Result<CSW, ArmError> {
         const { assert!(crate::architecture::arm::ap::CSW::ADDRESS == CSW::ADDRESS) };
         self.csw = probe.read_ap_register(self)?;
